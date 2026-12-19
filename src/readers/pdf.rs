@@ -1108,6 +1108,7 @@ fn run_page_ocr(
     }
 
     let mut cmd = Command::new("tesseract");
+    hide_tesseract_window(&mut cmd);
     cmd.arg(&png_path)
         .arg("stdout")
         .arg("-l")
@@ -1173,8 +1174,20 @@ fn run_page_ocr(
     text.lines().map(str::to_string).collect()
 }
 
+#[cfg(windows)]
+fn hide_tesseract_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_tesseract_window(_cmd: &mut Command) {}
+
 fn probe_tesseract_langs() -> Option<Vec<String>> {
-    let out = Command::new("tesseract")
+    let mut cmd = Command::new("tesseract");
+    hide_tesseract_window(&mut cmd);
+    let out = cmd
         .arg("--list-langs")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

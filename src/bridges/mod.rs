@@ -29,9 +29,21 @@ pub fn external_tool_status() -> ExternalToolStatus {
     })
 }
 
+#[cfg(windows)]
+fn hide_console_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    /// Windows `CREATE_NO_WINDOW` flag so background conversions never flash a cmd window.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(_cmd: &mut Command) {}
+
 fn command_succeeds(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    hide_console_window(&mut cmd);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -49,26 +61,34 @@ fn libreoffice_bin() -> Option<&'static str> {
     }
 }
 
-/// Runs a subprocess with `shell = false`, isolated `HOME`, and a strict kill-on-timeout guard.
+/// Runs a subprocess with `shell = false`, isolated user profile/home, and a strict kill-on-timeout guard.
 fn run_isolated_command(
     program: &str,
     args: &[&str],
     work_dir: &Path,
     timeout: Duration,
 ) -> Result<Vec<u8>, ConversionError> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    hide_console_window(&mut cmd);
+    cmd.args(args)
         .current_dir(work_dir)
         .env("HOME", work_dir)
         .env("XDG_CONFIG_HOME", work_dir)
         .env("XDG_CACHE_HOME", work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| {
-            ConversionError::ToolUnavailable(format!("failed launching '{program}': {err}"))
-        })?;
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        cmd.env("USERPROFILE", work_dir)
+            .env("APPDATA", work_dir)
+            .env("LOCALAPPDATA", work_dir);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        ConversionError::ToolUnavailable(format!("failed launching '{program}': {err}"))
+    })?;
 
     let deadline = Instant::now() + timeout;
     loop {
@@ -201,7 +221,7 @@ pub fn convert_via_libreoffice(
         ConversionError::Engine(format!("failed writing temp input for LibreOffice: {err}"))
     })?;
 
-    let profile_arg = format!("-env:UserInstallation=file://{}", profile_dir.display());
+    let profile_arg = format!("-env:UserInstallation={}", path_to_file_uri(&profile_dir));
     let out_dir_str = out_dir.to_string_lossy().into_owned();
     let in_str = in_path.to_string_lossy().into_owned();
 
@@ -230,5 +250,39 @@ pub fn convert_via_libreoffice(
     std::fs::read(&expected_out).map_err(|err| {
         ConversionError::Engine(format!("failed reading LibreOffice output file: {err}"))
     })
+}
+
+/// Converts a filesystem path to a `file://` URI accepted by LibreOffice on both Unix and Windows.
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = stripped.replace('\\', "/");
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_to_file_uri;
+    use std::path::Path;
+
+    #[test]
+    fn formats_file_uri_for_unix_and_windows_paths() {
+        assert_eq!(
+            path_to_file_uri(Path::new("/tmp/lo-profile")),
+            "file:///tmp/lo-profile"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new(r"C:\Users\Ramiro\AppData\Local\Temp\lo-profile")),
+            "file:///C:/Users/Ramiro/AppData/Local/Temp/lo-profile"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new(r"\\?\C:\Temp\lo-profile")),
+            "file:///C:/Temp/lo-profile"
+        );
+    }
 }
 

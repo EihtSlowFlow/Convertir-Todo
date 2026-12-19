@@ -51,6 +51,14 @@ impl TemplateStore {
         {
             return PathBuf::from(explicit.trim());
         }
+        #[cfg(windows)]
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+            && !local_app_data.trim().is_empty()
+        {
+            return PathBuf::from(local_app_data.trim())
+                .join("text-converter")
+                .join("templates");
+        }
         PathBuf::from("data/form-templates")
     }
 

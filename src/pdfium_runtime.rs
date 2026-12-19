@@ -28,15 +28,42 @@ fn candidate_library_dirs() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(trimmed));
         }
     }
+    // Check beside the running executable first so Windows Task Scheduler / shortcuts
+    // always locate `pdfium.dll` regardless of the current working directory.
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        dirs.push(exe_dir.to_path_buf());
+        dirs.push(exe_dir.join("lib"));
+        dirs.push(exe_dir.join("third_party").join("pdfium").join("lib"));
+    }
     dirs.push(PathBuf::from("./third_party/pdfium/lib"));
     dirs.push(PathBuf::from("./lib"));
     dirs.push(PathBuf::from("./"));
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            let base = PathBuf::from(trimmed).join("text-converter");
+            dirs.push(base.clone());
+            dirs.push(base.join("pdfium").join("lib"));
+            dirs.push(base.join("lib"));
+        }
+    }
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        let trimmed = user_profile.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed).join(".local/lib/pdfium/lib"));
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
         dirs.push(PathBuf::from(&home).join(".local/lib/pdfium/lib"));
         dirs.push(PathBuf::from(home).join(".local/lib"));
     }
-    dirs.push(PathBuf::from("/usr/local/lib"));
-    dirs.push(PathBuf::from("/usr/lib"));
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/usr/local/lib"));
+        dirs.push(PathBuf::from("/usr/lib"));
+    }
     dirs
 }
 
@@ -51,9 +78,11 @@ fn bind_pdfium_library() -> Result<Box<dyn PdfiumLibraryBindings>, String> {
     }
 
     Pdfium::bind_to_system_library().map_err(|err| {
-        format!(
-            "libpdfium could not be loaded from PDFIUM_LIB_DIR, ~/.local/lib/pdfium/lib, or system paths: {err}"
-        )
+        #[cfg(windows)]
+        let lib_hint = "pdfium.dll (place next to text-converter.exe or set PDFIUM_LIB_DIR)";
+        #[cfg(not(windows))]
+        let lib_hint = "libpdfium (set PDFIUM_LIB_DIR or place in ~/.local/lib/pdfium/lib)";
+        format!("{lib_hint} could not be loaded: {err}")
     })
 }
 
