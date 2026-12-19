@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Convertir Todo — Conversor Local &amp; PDF Exacto</title>
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/static/icons/favicon-16x16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/static/tokens.css" />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img
+          class="brand-mark"
+          src="/static/icons/logo-buena-carajo-icono.png"
+          alt="Convertir Todo"
+          width="40"
+          height="40"
+        />
+        <div>
+          <h1>Convertir Todo</h1>
+          <p id="server-status">Conectando con el servidor local…</p>
+        </div>
+      </div>
+      <nav class="tabs" role="tablist" aria-label="Modos de trabajo">
+        <button
+          type="button"
+          class="tab-btn"
+          role="tab"
+          aria-selected="true"
+          data-tab="panel-convert"
+        >
+          Convertir Formatos
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          data-tab="panel-pdf-forms"
+        >
+          Completar PDF Exacto
+        </button>
+      </nav>
+    </header>
+
+    <main class="main-shell">
+      <!-- TAB 1: Hub-and-Spoke Document Conversion -->
+      <section id="panel-convert" class="panel" role="tabpanel">
+        <div class="grid-2">
+          <div class="card">
+            <h2>Entrada y Opciones</h2>
+
+            <div
+              id="convert-dropzone"
+              class="dropzone"
+              tabindex="0"
+              role="button"
+              aria-label="Subir archivo para convertir"
+            >
+              <input id="convert-file-input" type="file" />
+              <p class="dropzone-title">Arrastrá un documento aquí o hacé clic para elegir</p>
+              <p class="dropzone-hint">MD, TXT, PDF, HTML, DOCX, ODT, RTF (100% local en tu equipo)</p>
+              <div id="convert-file-pill" class="file-pill" hidden></div>
+            </div>
+
+            <div class="field-group field-group-grow">
+              <label for="convert-text">O pegá texto directamente (Markdown / TXT)</label>
+              <textarea
+                id="convert-text"
+                placeholder="# Título&#10;&#10;Escribí o pegá contenido con acentos, ñ, tablas o bloques de código…"
+              ></textarea>
+            </div>
+
+            <div class="field-row">
+              <div class="field-group">
+                <label for="source-format">Formato origen</label>
+                <select id="source-format"></select>
+              </div>
+              <div class="field-group">
+                <label for="target-format">Formato destino</label>
+                <select id="target-format"></select>
+              </div>
+            </div>
+
+            <div id="opts-txt-docs" class="field-row">
+              <div class="field-group">
+                <label for="opt-max-width">Ancho de columnas (TXT docs)</label>
+                <input id="opt-max-width" type="number" min="24" max="240" value="80" />
+              </div>
+              <div class="field-group">
+                <label for="opt-link-style">Estilo de enlaces</label>
+                <select id="opt-link-style">
+                  <option value="inline">Inline — Etiqueta (URL)</option>
+                  <option value="footnotes">Notas al pie — Etiqueta [1]</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="opts-typst-pdf" class="field-group" hidden>
+              <label for="opt-typst-profile">Perfil de impresión PDF (Typst)</label>
+              <select id="opt-typst-profile">
+                <option value="clean-doc">Clean Doc (A4 balanceado)</option>
+                <option value="compact">Compact (márgenes ajustados)</option>
+                <option value="academic">Academic (serif justificado)</option>
+              </select>
+            </div>
+
+            <div class="field-row">
+              <div class="field-group">
+                <label for="opt-line-ending">Saltos de línea</label>
+                <select id="opt-line-ending">
+                  <option value="lf">LF (Unix / Linux)</option>
+                  <option value="crlf">CRLF (Windows)</option>
+                </select>
+              </div>
+              <div class="field-group" style="justify-content: flex-end">
+                <label class="inline-check">
+                  <input id="opt-ocr" type="checkbox" checked />
+                  <span>OCR automático en PDF escaneados</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="output-name-panel">
+              <label for="opt-output-name">Nombre del documento de salida</label>
+              <div class="output-name-input-wrap">
+                <input
+                  id="opt-output-name"
+                  type="text"
+                  placeholder="Ej: apunte_unidad_4 (vacío = nombre automático)"
+                  autocomplete="off"
+                />
+                <span id="opt-output-ext" class="ext-chip" aria-label="Extensión de salida">.txt</span>
+              </div>
+            </div>
+
+            <div class="btn-row">
+              <button id="btn-convert" type="button" class="btn btn-primary">Convertir</button>
+              <button id="btn-download-converted" type="button" class="btn" disabled>
+                Descargar resultado
+              </button>
+            </div>
+
+            <div id="convert-error" class="banner banner-error" role="alert" hidden></div>
+            <div id="convert-ok" class="banner banner-ok" hidden></div>
+            <div id="convert-warnings" class="banner banner-warn" hidden></div>
+          </div>
+
+          <div class="card">
+            <h2>Vista Previa del Resultado</h2>
+            <p class="muted">
+              Las conversiones de texto muestran el resultado exacto en UTF-8 aquí; los archivos PDF/DOCX se descargan listos para imprimir.
+            </p>
+            <pre id="convert-preview" class="preview-box">Todavía no hay una conversión ejecutada.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Zero-Shift In-Place PDF Form Filler -->
+      <section id="panel-pdf-forms" class="panel" role="tabpanel" hidden>
+        <div class="forms-layout">
+          <div class="card">
+            <h2>Formulario PDF In-Place</h2>
+            <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.75rem">
+              <span id="pdf-mode-badge" class="badge badge-accent">Sin PDF cargado</span>
+              <span id="pdf-hash-badge" class="badge">—</span>
+            </div>
+
+            <div
+              id="pdf-dropzone"
+              class="dropzone"
+              tabindex="0"
+              role="button"
+              aria-label="Subir formulario PDF"
+            >
+              <input id="pdf-file-input" type="file" accept="application/pdf,.pdf" />
+              <p class="dropzone-title">Subí un PDF para completar sin desfase (0 mm)</p>
+              <p class="dropzone-hint">Detecta AcroForm automáticamente o habilita overlay (x, y)</p>
+            </div>
+
+            <div id="acro-fields-section" hidden>
+              <h3>Campos AcroForm detectados</h3>
+              <div id="acro-fields-list"></div>
+            </div>
+
+            <h3>Nuevo campo overlay (clic en la página)</h3>
+            <div class="field-row">
+              <div class="field-group">
+                <label for="new-overlay-kind">Tipo</label>
+                <select id="new-overlay-kind">
+                  <option value="text">Texto UTF-8</option>
+                  <option value="check">Tilde (✓)</option>
+                  <option value="cross">Cruz (✗)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="new-overlay-size">Tamaño (pt)</label>
+                <input id="new-overlay-size" type="number" min="6" max="48" step="0.5" value="11" />
+              </div>
+            </div>
+            <div class="field-group">
+              <label for="new-overlay-text">Texto por defecto al hacer clic</label>
+              <input id="new-overlay-text" type="text" value="Texto" />
+            </div>
+
+            <h3>Campos posicionados</h3>
+            <div id="overlay-fields-list" class="overlay-list">
+              <p class="muted">
+                Hacé clic sobre la página del PDF para ubicar texto, tildes (✓) o cruces (✗).
+              </p>
+            </div>
+
+            <label class="inline-check">
+              <input id="opt-flatten" type="checkbox" />
+              <span>Aplanar campos AcroForm (bloquear edición)</span>
+            </label>
+
+            <h3>Plantillas JSON reutilizables</h3>
+            <div class="field-group">
+              <label for="template-name">Guardar coordenadas actuales como plantilla</label>
+              <div style="display: flex; gap: 0.5rem">
+                <input id="template-name" type="text" placeholder="Ej: declaracion_afip" />
+                <button id="btn-save-template" type="button" class="btn btn-sm" disabled>
+                  Guardar
+                </button>
+              </div>
+            </div>
+            <div class="field-group">
+              <label for="template-select">Cargar plantilla guardada</label>
+              <div style="display: flex; gap: 0.5rem">
+                <select id="template-select"></select>
+                <button id="btn-load-template" type="button" class="btn btn-sm">Cargar</button>
+              </div>
+            </div>
+
+            <div class="output-name-panel">
+              <label for="pdf-output-name">Nombre del PDF de salida</label>
+              <div class="output-name-input-wrap">
+                <input
+                  id="pdf-output-name"
+                  type="text"
+                  placeholder="Ej: formulario_completado (vacío = nombre automático)"
+                  autocomplete="off"
+                />
+                <span class="ext-chip" aria-label="Extensión de salida">.pdf</span>
+              </div>
+            </div>
+
+            <div class="btn-row">
+              <button id="btn-preview-filled" type="button" class="btn btn-primary" disabled>
+                Previsualizar PDF completado
+              </button>
+              <button id="btn-download-filled" type="button" class="btn" disabled>
+                Descargar PDF completado
+              </button>
+            </div>
+
+            <div id="pdf-error" class="banner banner-error" role="alert" hidden></div>
+            <div id="pdf-ok" class="banner banner-ok" hidden></div>
+            <div id="pdf-warnings" class="banner banner-warn" hidden></div>
+          </div>
+
+          <div class="card">
+            <div class="canvas-toolbar">
+              <strong id="pdf-page-label">Sin documento</strong>
+              <div style="display: flex; gap: 0.4rem; flex-wrap: wrap">
+                <button id="btn-toggle-preview-mode" type="button" class="btn btn-sm" hidden>
+                  Ver resultado renderizado
+                </button>
+                <button id="btn-prev-page" type="button" class="btn btn-sm" disabled>
+                  Anterior
+                </button>
+                <button id="btn-next-page" type="button" class="btn btn-sm" disabled>
+                  Siguiente
+                </button>
+              </div>
+            </div>
+            <div id="pdf-stage" class="pdf-stage-wrap">
+              <p class="muted">
+                Subí un PDF para ver sus páginas y posicionar campos con exactitud.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>
+

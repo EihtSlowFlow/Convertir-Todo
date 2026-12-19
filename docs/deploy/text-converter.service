@@ -1,0 +1,21 @@
+[Unit]
+Description=Convertir Todo — Localhost Document Converter & Exact PDF Form Filler
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ramiro/Documentos/Convertir-Todo
+ExecStart=/home/ramiro/.local/bin/text-converter
+Environment=HOST=127.0.0.1
+Environment=PORT=7878
+Environment=PDFIUM_LIB_DIR=/home/ramiro/.local/lib/pdfium/lib
+Environment=FORM_TEMPLATES_DIR=/home/ramiro/.local/share/text-converter/templates
+Environment=RUST_LOG=info
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
+

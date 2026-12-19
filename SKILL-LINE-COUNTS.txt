@@ -1,0 +1,14 @@
+  30  .agents/skills/conversion-testing-qa/SKILL.md
+  34  .agents/skills/converter-architecture/SKILL.md
+  33  .agents/skills/encoding-and-sanitization/SKILL.md
+  32  .agents/skills/file-security-and-sandbox/SKILL.md
+  30  .agents/skills/frontend-local-ui/SKILL.md
+  29  .agents/skills/localhost-web-server/SKILL.md
+  28  .agents/skills/markdown-processing/SKILL.md
+  37  .agents/skills/office-html-pandoc/SKILL.md
+  33  .agents/skills/pdf-extraction/SKILL.md
+  36  .agents/skills/pdf-form-filling-inplace/SKILL.md
+  34  .agents/skills/pdf-generation-typst/SKILL.md
+  34  .agents/skills/rust-core-conventions/SKILL.md
+  33  .agents/skills/structured-txt-docs/SKILL.md
+ 423  total
