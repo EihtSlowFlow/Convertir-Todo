@@ -172,10 +172,34 @@ fn is_bare_latex_math_line(trimmed: &str) -> bool {
         || trimmed.contains('$')
         || trimmed.contains('`')
         || trimmed.contains("://")
+        || trimmed.contains("**")
+        || trimmed.contains("__")
         || trimmed.starts_with(['#', '-', '*', '>', '|', '+'])
     {
         return false;
     }
+
+    // Reject ordered list items (`1. ...`, `2) ...`, `10. ...`).
+    let digit_prefix = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_prefix > 0
+        && let Some(rest) = trimmed.get(digit_prefix..)
+        && (rest.starts_with(". ") || rest.starts_with(") "))
+    {
+        return false;
+    }
+
+    // Reject prose sentences ending in terminal punctuation or containing explanatory colons.
+    if trimmed.ends_with(['.', ':', ';', '?', '!'])
+        && !trimmed.ends_with(r"\dots")
+        && !trimmed.ends_with(r"\ldots")
+        && !trimmed.ends_with(r"\cdots")
+    {
+        return false;
+    }
+    if trimmed.contains(": ") {
+        return false;
+    }
+
     const UNAMBIGUOUS_CMDS: &[&str] = &[
         r"\times",
         r"\qquad",
@@ -215,13 +239,24 @@ fn is_bare_latex_math_line(trimmed: &str) -> bool {
     ];
     let has_math_cmd = UNAMBIGUOUS_CMDS.iter().any(|cmd| trimmed.contains(cmd));
     let has_math_op = trimmed.contains(['=', '_', '^', '{', '+', '/']);
-    // Avoid misclassifying long prose sentences that happen to mention a LaTeX token.
-    let word_count = trimmed.split_whitespace().count();
-    let prose_words = trimmed
-        .split_whitespace()
-        .filter(|w| w.len() >= 4 && w.chars().all(char::is_alphabetic))
-        .count();
-    has_math_cmd && has_math_op && (prose_words * 3 <= word_count)
+    if !has_math_cmd || !has_math_op {
+        return false;
+    }
+
+    // Count human prose words (3+ alphabetic chars after stripping outer punctuation,
+    // excluding LaTeX commands). Standalone display equations never contain full sentences.
+    let mut prose_words = 0usize;
+    for token in trimmed.split_whitespace() {
+        if token.starts_with('\\') {
+            continue;
+        }
+        let cleaned = token.trim_matches(|c: char| !c.is_alphanumeric());
+        if cleaned.chars().count() >= 3 && cleaned.chars().all(char::is_alphabetic) {
+            prose_words += 1;
+        }
+    }
+
+    prose_words <= 2
 }
 
 fn detect_math_env_open(trimmed: &str) -> Option<&'static str> {
@@ -404,10 +439,14 @@ fn render_unicode_slice(chars: &[char], mut i: usize, stop_on_brace: bool) -> (S
                     }
                     i = next_pos;
                 }
-                "text" | "mathrm" | "mathbf" | "mathit" | "operatorname" | "mathcal" | "mathbb"
-                | "unit" | "si" => {
+                "text" | "mathrm" | "operatorname" | "unit" | "si" => {
                     let (arg, next_pos) = parse_math_group(chars, skip_spaces(chars, i));
-                    out.push_str(&arg);
+                    out.push_str(&arg.replace(r"\%", "%"));
+                    i = next_pos;
+                }
+                "mathbf" | "textbf" | "mathit" | "mathcal" | "mathbb" => {
+                    let (arg, next_pos) = parse_math_group(chars, skip_spaces(chars, i));
+                    out.push_str(&latex_to_unicode(&arg));
                     i = next_pos;
                 }
                 "left" | "right" | "big" | "Big" | "bigg" | "Bigg" => {
@@ -547,7 +586,7 @@ fn render_html_slice(chars: &[char], mut i: usize, stop_on_brace: bool) -> (Stri
                     out.push_str("</span>");
                     i = next_pos;
                 }
-                "mathbf" => {
+                "mathbf" | "textbf" => {
                     let (arg, next_pos) = parse_math_group(chars, skip_spaces(chars, i));
                     out.push_str("<strong>");
                     out.push_str(&latex_to_html(&arg));
@@ -683,7 +722,7 @@ fn render_typst_slice(chars: &[char], mut i: usize, stop_on_brace: bool) -> (Str
                     out.push_str(&format!(" \"{escaped}\" "));
                     i = next_pos;
                 }
-                "mathbf" => {
+                "mathbf" | "textbf" => {
                     let (arg, next_pos) = parse_math_group(chars, skip_spaces(chars, i));
                     let inner = latex_to_typst_math(&arg);
                     out.push_str(&format!(" bold({inner}) "));
@@ -1042,8 +1081,9 @@ fn is_math_token_left_boundary(chars: &[char], idx: usize) -> bool {
 }
 
 /// Conservatively matches a single-letter math variable with subscript/superscript
-/// (`W_p`, `P_1`, `V_s`, `I_s`, `W_t`, `R_{eq}`, `V_p^2`) or a number with exponent
-/// (`10^3`, `10^{-3}`, `2^8`), while strictly rejecting programming `snake_case` tokens
+/// (`W_p`, `P_1`, `V_s`, `I_s`, `W_t`, `R_{eq}`, `V_p^2`), a short SI unit with exponent
+/// (`mm^2`, `cm^3`, `km^2`), or a number with exponent/degree (`10^3`, `10^{-3}`, `20^\circ`,
+/// `20^\circ C`, `20^\circ\text{C}`), while strictly rejecting programming `snake_case` tokens
 /// (`txt_docs`, `e_mail`, `a_b_c`, `v_max`).
 fn try_consume_bare_script_token(chars: &[char], start: usize) -> Option<(String, usize)> {
     let mut j = start;
@@ -1051,20 +1091,49 @@ fn try_consume_bare_script_token(chars: &[char], start: usize) -> Option<(String
         while j < chars.len() && chars[j].is_ascii_digit() {
             j += 1;
         }
-        // Numbers only trigger on superscript `^` (e.g. `10^3`, `10^{-6}`), never `_`.
+        // Numbers only trigger on superscript `^` (e.g. `10^3`, `10^{-6}`, `20^\circ`), never `_`.
         if j >= chars.len() || chars[j] != '^' {
             return None;
         }
     } else if chars[j].is_ascii_alphabetic() {
-        j += 1;
-        // Require single-letter variable base so multi-letter `snake_case` (`txt_docs`) never matches.
-        if j >= chars.len() || !matches!(chars[j], '_' | '^') {
+        let mut letters = 0usize;
+        while j < chars.len() && chars[j].is_ascii_alphabetic() && letters < 4 {
+            j += 1;
+            letters += 1;
+        }
+        if j >= chars.len() {
+            return None;
+        }
+        // `_` only matches single-letter bases (`W_p`, `R_{carga}`) so `snake_case` never matches.
+        // `^` also allows short 1..=3 letter SI unit bases (`mm^2`, `cm^3`, `km^2`).
+        if chars[j] == '_' {
+            if letters != 1 {
+                return None;
+            }
+        } else if chars[j] == '^' {
+            if !(1..=3).contains(&letters) {
+                return None;
+            }
+        } else {
             return None;
         }
     } else {
         return None;
     }
 
+    let (next_j, matched_any) = consume_attached_scripts(chars, j);
+    if !matched_any {
+        return None;
+    }
+
+    let expr: String = chars[start..next_j].iter().collect();
+    Some((expr, next_j))
+}
+
+/// Consumes one or more immediately attached `_...` / `^...` script expressions starting at `j`,
+/// including braced groups (`_{carga}`, `^{\circ}`), `\circ`/`\degree` (plus optional `C`/`F`/`K`
+/// or `\text{C}`), and single-character scripts with clean right boundaries.
+fn consume_attached_scripts(chars: &[char], mut j: usize) -> (usize, bool) {
     let mut matched_any = false;
     while j < chars.len() && matches!(chars[j], '_' | '^') {
         let is_sub = chars[j] == '_';
@@ -1083,7 +1152,20 @@ fn try_consume_bare_script_token(chars: &[char], start: usize) -> Option<(String
             }
             j = after_brace;
             matched_any = true;
+            if !is_sub && matches!(inner.trim(), r"\circ" | r"\degree" | "°") {
+                j = consume_optional_temp_unit(chars, j);
+            }
             continue;
+        }
+
+        // Support `^\circ` / `^\degree` (e.g. `20^\circ C`, `20^\circ\text{C}`, `90^\circ`).
+        if !is_sub && chars[j] == '\\' {
+            let (cmd, after_cmd) = read_latex_command(chars, j);
+            if matches!(cmd.as_str(), "circ" | "degree") {
+                j = consume_optional_temp_unit(chars, after_cmd);
+                matched_any = true;
+                continue;
+            }
         }
 
         // Unbraced single character script (`_p`, `_1`, `^2`, `^n`):
@@ -1106,13 +1188,35 @@ fn try_consume_bare_script_token(chars: &[char], start: usize) -> Option<(String
             break;
         }
     }
+    (j, matched_any)
+}
 
-    if !matched_any {
-        return None;
+/// Consumes an optional trailing temperature scale (`C`, `F`, `K`, `\text{C}`, `\mathrm{C}`)
+/// immediately after `^\circ` / `^{\circ}` / `\degree`.
+fn consume_optional_temp_unit(chars: &[char], start: usize) -> usize {
+    let mut k = start;
+    while k < chars.len() && chars[k] == ' ' {
+        k += 1;
     }
-
-    let expr: String = chars[start..j].iter().collect();
-    Some((expr, j))
+    if k < chars.len() && chars[k] == '\\' {
+        let (cmd, after_cmd) = read_latex_command(chars, k);
+        if matches!(cmd.as_str(), "text" | "mathrm" | "unit" | "si") {
+            let brace_pos = skip_spaces(chars, after_cmd);
+            if brace_pos < chars.len() && chars[brace_pos] == '{' {
+                let (inner, after_group) = parse_math_group(chars, brace_pos);
+                if matches!(inner.trim(), "C" | "F" | "K") {
+                    return after_group;
+                }
+            }
+        }
+    }
+    if k < chars.len() && matches!(chars[k], 'C' | 'F' | 'K') {
+        let next_pos = k + 1;
+        if next_pos >= chars.len() || !chars[next_pos].is_alphanumeric() {
+            return next_pos;
+        }
+    }
+    start
 }
 
 fn flush_plain(plain: &mut String, out: &mut Vec<Inline>) {
@@ -1176,10 +1280,19 @@ fn try_consume_latex_quantity(chars: &[char], start: usize) -> Option<(String, u
         j -= 1;
     }
 
-    // Check for optional spacing macros (`\,`, `\;`, `\ `) followed by a unit macro or Greek symbol.
+    // Check for optional scripts (`^\circ\text{C}`, `^2`), spacing macros (`\,`, `\;`, `\ `),
+    // and trailing unit macros (`\text{ mm}^2`, `\Omega`, etc.).
     let mut k = j;
     loop {
         let before = k;
+        if k < chars.len() && chars[k] == '^' {
+            let (after_script, matched) = consume_attached_scripts(chars, k);
+            if matched {
+                has_latex = true;
+                k = after_script;
+                continue;
+            }
+        }
         while k < chars.len() && chars[k] == ' ' {
             // Only bridge space if immediately followed by a unit macro.
             if k + 1 < chars.len() && chars[k + 1] == '\\' {
@@ -1202,17 +1315,21 @@ fn try_consume_latex_quantity(chars: &[char], start: usize) -> Option<(String, u
                 let brace_pos = skip_spaces(chars, after_cmd);
                 if brace_pos < chars.len() && chars[brace_pos] == '{' {
                     let (_, after_group) = parse_math_group(chars, brace_pos);
+                    let (after_scripts, _) = consume_attached_scripts(chars, after_group);
                     has_latex = true;
-                    k = after_group;
+                    k = after_scripts;
                     continue;
                 }
             }
-            if matches!(
-                cmd.as_str(),
-                "Omega" | "mu" | "degree" | "circ" | "Phi" | "pi"
-            ) {
+            if matches!(cmd.as_str(), "degree" | "circ") {
                 has_latex = true;
-                k = after_cmd;
+                k = consume_optional_temp_unit(chars, after_cmd);
+                continue;
+            }
+            if matches!(cmd.as_str(), "Omega" | "mu" | "Phi" | "pi") {
+                let (after_scripts, _) = consume_attached_scripts(chars, after_cmd);
+                has_latex = true;
+                k = after_scripts;
                 continue;
             }
         }
@@ -1227,8 +1344,8 @@ fn try_consume_latex_quantity(chars: &[char], start: usize) -> Option<(String, u
     Some((expr, k))
 }
 
-/// Consumes an unambiguous bare inline LaTeX command (`\text{...}`, `\frac{a}{b}`, `\sqrt{x}`,
-/// `\times`, `\Omega`, etc.).
+/// Consumes an unambiguous bare inline LaTeX command (`\text{mm}^2`, `\frac{a}{b}`, `\sqrt{x}`,
+/// `\times`, `\Omega`, etc.), including immediately attached scripts (`^2`, `_0`).
 fn try_consume_bare_latex_command(chars: &[char], start: usize) -> Option<(String, usize)> {
     let (cmd, after_cmd) = read_latex_command(chars, start);
     if cmd.is_empty() {
@@ -1236,12 +1353,13 @@ fn try_consume_bare_latex_command(chars: &[char], start: usize) -> Option<(Strin
     }
 
     match cmd.as_str() {
-        "text" | "mathrm" | "mathbf" | "mathit" | "operatorname" | "unit" | "si" => {
+        "text" | "mathrm" | "mathbf" | "textbf" | "mathit" | "operatorname" | "unit" | "si" => {
             let brace_pos = skip_spaces(chars, after_cmd);
             if brace_pos < chars.len() && chars[brace_pos] == '{' {
                 let (_, after_group) = parse_math_group(chars, brace_pos);
-                let expr: String = chars[start..after_group].iter().collect();
-                return Some((expr, after_group));
+                let (end, _) = consume_attached_scripts(chars, after_group);
+                let expr: String = chars[start..end].iter().collect();
+                return Some((expr, end));
             }
             None
         }
@@ -1279,7 +1397,7 @@ fn try_consume_bare_latex_command(chars: &[char], start: usize) -> Option<(Strin
         "times" | "cdot" | "centerdot" | "div" | "pm" | "mp" | "neq" | "ne" | "leq" | "le"
         | "geq" | "ge" | "approx" | "equiv" | "propto" | "infty" | "Rightarrow"
         | "Leftrightarrow" | "rightarrow" | "leftarrow" | "leftrightarrow" | "sum" | "prod"
-        | "int" | "oint" | "partial" | "nabla" | "degree" | "angle" | "qquad" | "quad"
+        | "int" | "oint" | "partial" | "nabla" | "degree" | "circ" | "angle" | "qquad" | "quad"
         | "alpha" | "beta" | "gamma" | "delta" | "epsilon" | "varepsilon" | "theta" | "lambda"
         | "mu" | "pi" | "rho" | "sigma" | "tau" | "phi" | "varphi" | "omega" | "Gamma"
         | "Delta" | "Theta" | "Lambda" | "Pi" | "Sigma" | "Phi" | "Psi" | "Omega" => {
@@ -1287,11 +1405,205 @@ fn try_consume_bare_latex_command(chars: &[char], start: usize) -> Option<(Strin
             if after_cmd < chars.len() && chars[after_cmd].is_ascii_alphabetic() {
                 return None;
             }
-            let expr: String = chars[start..after_cmd].iter().collect();
-            Some((expr, after_cmd))
+            let (end, _) = consume_attached_scripts(chars, after_cmd);
+            let expr: String = chars[start..end].iter().collect();
+            Some((expr, end))
         }
         _ => None,
     }
+}
+
+/// Returns `true` when an inline LaTeX expression represents a simple typographic quantity,
+/// decimal number, degree, SI unit, or standalone symbol (e.g. `0{,}015`, `20^\circ\text{C}`,
+/// `\Omega \cdot \text{mm}^2 / \text{m}`, `220\text{ V}`, `0{,}23\text{ A}`, `\rho`) that
+/// renders more cleanly in DOCX as crisp upright Unicode text than as Cambria Math OMML italics.
+///
+/// Always returns `false` for algebraic formulas, equations, fractions, roots, and subscripted
+/// variables (`W_p`, `I_s`, `R_{carga}`, `R = \rho \cdot \frac{L}{S}`, `Z = \sqrt{R^2 + X^2}`).
+pub fn is_plain_typographic_math(tex: &str) -> bool {
+    let trimmed = tex.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // Any algebraic operator, subscript, relation, or structural math command stays native OMML.
+    if trimmed.contains(['_', '=', '<', '>', '+', '-', '!', '|']) {
+        return false;
+    }
+    for complex_cmd in [
+        r"\frac", r"\dfrac", r"\tfrac", r"\sqrt", r"\sum", r"\prod", r"\int", r"\oint",
+        r"\lim", r"\qquad", r"\quad", r"\left", r"\right", r"\begin", r"\binom", r"\vec",
+        r"\hat", r"\bar", r"\overline", r"\times", r"\pm", r"\mp", r"\leq", r"\geq", r"\neq",
+        r"\approx", r"\equiv", r"\Rightarrow", r"\Leftrightarrow", r"\rightarrow",
+    ] {
+        if trimmed.contains(complex_cmd) {
+            return false;
+        }
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace()
+            || ch.is_ascii_digit()
+            || matches!(
+                ch,
+                ',' | '.' | '%' | '/' | '(' | ')' | '{' | '}' | '°' | '·' | 'Ω' | 'ρ' | 'μ'
+            )
+        {
+            i += 1;
+            continue;
+        }
+        if ch == '^' {
+            i += 1;
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= chars.len() {
+                return false;
+            }
+            let (arg, next_i) = parse_math_group(&chars, i);
+            let arg_unicode = latex_to_unicode(&arg);
+            if arg_unicode.is_empty() || map_script_unicode(&arg_unicode, false).is_none() {
+                return false;
+            }
+            i = next_i;
+            continue;
+        }
+        if ch == '\\' {
+            let (cmd, next_i) = read_latex_command(&chars, i);
+            match cmd.as_str() {
+                "text" | "mathrm" | "mathbf" | "textbf" | "unit" | "si" => {
+                    let brace_pos = skip_spaces(&chars, next_i);
+                    if brace_pos >= chars.len() || chars[brace_pos] != '{' {
+                        return false;
+                    }
+                    let (_, after_group) = parse_math_group(&chars, brace_pos);
+                    i = after_group;
+                    continue;
+                }
+                "," | ";" | ":" | " " | "%" | "cdot" | "centerdot" | "circ" | "degree"
+                | "Omega" | "mu" | "rho" | "pi" | "phi" | "varphi" | "omega" | "alpha"
+                | "beta" | "gamma" | "delta" | "Delta" | "Phi" | "theta" | "lambda" | "sigma"
+                | "eta" | "tau" => {
+                    i = next_i;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        if ch.is_ascii_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if is_known_si_unit(&word) {
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    true
+}
+
+/// If `tex` is a standalone `\mathbf{...}` or `\textbf{...}` wrapping a simple typographic
+/// quantity/unit (e.g. `\mathbf{2{,}3\%}`, `\mathbf{10\text{ A}}`), returns the rendered
+/// Unicode text so DOCX can emit a crisp bold body run instead of Cambria Math OMML.
+pub fn unwrap_bold_plain_math(tex: &str) -> Option<String> {
+    let trimmed = tex.trim();
+    let rest = trimmed
+        .strip_prefix(r"\mathbf")
+        .or_else(|| trimmed.strip_prefix(r"\textbf"))?;
+    let chars: Vec<char> = rest.trim_start().chars().collect();
+    if chars.first().copied() != Some('{') {
+        return None;
+    }
+    let (inner, end_idx) = parse_math_group(&chars, 0);
+    if end_idx != chars.len() {
+        return None;
+    }
+    if is_plain_typographic_math(&inner) {
+        Some(latex_to_unicode(&inner))
+    } else {
+        None
+    }
+}
+
+/// Escapes bare `%` inside LaTeX math as `\%` while keeping already-escaped `\%` intact,
+/// preventing Pandoc/LaTeX from treating `%` as a comment that eats the closing `$`.
+pub fn escape_unescaped_percent_in_tex(tex: &str) -> String {
+    if !tex.contains('%') {
+        return tex.to_string();
+    }
+    let mut out = String::with_capacity(tex.len() + 4);
+    let mut backslashes = 0usize;
+    for ch in tex.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            out.push(ch);
+            continue;
+        }
+        if ch == '%' && backslashes.is_multiple_of(2) {
+            out.push('\\');
+        }
+        backslashes = 0;
+        out.push(ch);
+    }
+    out
+}
+
+fn is_known_si_unit(word: &str) -> bool {
+    matches!(
+        word,
+        "mm" | "cm"
+            | "dm"
+            | "km"
+            | "m"
+            | "g"
+            | "kg"
+            | "mg"
+            | "s"
+            | "ms"
+            | "Hz"
+            | "kHz"
+            | "MHz"
+            | "V"
+            | "mV"
+            | "kV"
+            | "VCA"
+            | "VCC"
+            | "A"
+            | "mA"
+            | "kA"
+            | "W"
+            | "mW"
+            | "kW"
+            | "MW"
+            | "VA"
+            | "kVA"
+            | "var"
+            | "kvar"
+            | "J"
+            | "kJ"
+            | "Wh"
+            | "kWh"
+            | "C"
+            | "F"
+            | "K"
+            | "N"
+            | "Pa"
+            | "kPa"
+            | "MPa"
+            | "bar"
+            | "L"
+            | "ml"
+            | "h"
+            | "min"
+    )
 }
 
 #[cfg(test)]

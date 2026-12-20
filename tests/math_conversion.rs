@@ -330,3 +330,120 @@ fn braced_subscripts_r_carga_and_tsv_tables_convert_to_omml_and_bordered_docx_ta
     }
 }
 
+#[test]
+fn resistivity_table_degrees_exponents_and_pandoc_table_styling_render_cleanly() {
+    let registry = FormatRegistry::new();
+    let opts = ConversionOptions::default();
+
+    // 1. Exact resistivity table from user screenshot (bare LaTeX units, degrees, Spanish decimals).
+    let table_only = concat!(
+        "| Material | Resistividad \\rho (\\Omega \\cdot \\text{mm}^2 / \\text{m}) a 20^\\circ\\text{C} | Comportamiento comparativo destacado en el curso |\n",
+        "|---|---|---|\n",
+        "| **Plata** | 0{,}015 | El mejor conductor de la tabla, pero inviable en obra por su altísimo costo económico. |\n",
+        "| **Cobre** | 0{,}017 | Estándar en instalaciones domiciliarias (en el Manual figura 0{,}0178). |\n",
+        "| **Oro** | 0{,}021 | Más resistivo que el cobre y la plata a 20^\\circ\\text{C}, pero superior cuando trabaja a altas temperaturas. |\n",
+    );
+
+    let docx_native = registry
+        .convert(table_only.as_bytes(), Some("md"), "docx", None, &opts)
+        .expect("resistivity table -> native docx");
+    let xml_native = read_docx_document_xml(&docx_native.bytes);
+    assert!(!xml_native.contains(r"\circ"), "raw \\circ leaked:\n{xml_native}");
+    assert!(!xml_native.contains("^2"), "raw ^2 leaked:\n{xml_native}");
+    assert!(!xml_native.contains("{,}"), "raw {{,}} leaked:\n{xml_native}");
+    assert!(xml_native.contains("20°C"), "missing clean 20°C in DOCX");
+    assert!(xml_native.contains("mm²"), "missing clean mm² in DOCX");
+    assert!(xml_native.contains("0,015"), "missing clean 0,015 in DOCX");
+    assert!(xml_native.contains("0,0178"), "missing clean 0,0178 in DOCX");
+    assert!(xml_native.contains("EEF2F6"), "missing shaded header row");
+    assert!(xml_native.contains("F8FAFC"), "missing zebra row");
+    assert!(xml_native.contains("<w:tcBorders>"), "missing cell borders");
+
+    // 2. Same table combined with a real algebraic equation (forces Pandoc OMML path) —
+    //    both the equation AND the unified styled table (borders, shading, zebra, bold header,
+    //    proportional column widths) must render cleanly.
+    let with_formula = format!("La resistencia depende del material:\n$$\nR = \\rho \\cdot \\frac{{L}}{{S}}\n$$\n\n{table_only}");
+    let docx_pandoc = registry
+        .convert(with_formula.as_bytes(), Some("md"), "docx", None, &opts)
+        .expect("formula + resistivity table -> pandoc docx");
+    let xml_pandoc = read_docx_document_xml(&docx_pandoc.bytes);
+    assert!(!xml_pandoc.contains(r"\circ"), "raw \\circ leaked in pandoc DOCX");
+    assert!(!xml_pandoc.contains("^2"), "raw ^2 leaked in pandoc DOCX");
+    assert!(xml_pandoc.contains("20°C"), "missing clean 20°C in pandoc DOCX");
+    assert!(xml_pandoc.contains("mm²"), "missing clean mm² in pandoc DOCX");
+    assert!(xml_pandoc.contains("0,015"), "missing clean 0,015 in pandoc DOCX");
+    assert!(xml_pandoc.contains("EEF2F6"), "missing shaded header in pandoc DOCX");
+    assert!(xml_pandoc.contains("F8FAFC"), "missing zebra row in pandoc DOCX");
+    assert!(xml_pandoc.contains("<w:tcBorders>"), "missing cell borders in pandoc DOCX");
+    assert!(xml_pandoc.contains("<w:cantSplit"), "missing cantSplit in pandoc DOCX");
+    assert!(!xml_pandoc.contains(r#"w:val="Table""#), "Pandoc raw Table style should be replaced");
+    if external_tool_status().pandoc {
+        assert!(xml_pandoc.contains("<m:oMathPara>"), "missing display OMML equation");
+        assert!(xml_pandoc.contains("<m:f>"), "missing OMML fraction for L/S");
+    }
+}
+
+#[test]
+fn ordered_list_items_with_inline_latex_never_trigger_display_math_block() {
+    let registry = FormatRegistry::new();
+    let opts = ConversionOptions::default();
+
+    // Exact numbered list structure from user screenshot that previously triggered
+    // `is_bare_latex_math_line` and wrapped prose items in broken `$$ ... $$` blocks.
+    let md = concat!(
+        "## Lectura del apunte escrito frente al cálculo completo de ida y vuelta\n\n",
+        "1. **Cálculo considerando L = 45\\text{ m} totales (apunte PDF y ejercicios del Meet):** ",
+        "Si los 45\\text{ m} representan la suma total de ambos tramos (22{,}5\\text{ m} de fase más ",
+        "22{,}5\\text{ m} de neutro), la resistencia para 0{,}5\\text{ mm}^2 resulta: ",
+        "R = \\frac{0{,}017 \\times 45}{0{,}5} = 1{,}53\\ \\Omega. Al multiplicar por los 25\\text{ A} ",
+        "de consumo, la caída de tensión es \\Delta V = 25\\text{ A} \\times 1{,}53\\ \\Omega = ",
+        "38{,}25\\text{ V}, por lo que al departamento llegan apenas 220\\text{ V} - 38{,}25\\text{ V} = 181{,}75\\text{ V}.\n",
+        "2. **Cálculo considerando 45\\text{ m} de distancia lineal (ida y vuelta = 90\\text{ m}, clase de YouTube):** ",
+        "La resistencia se duplica a 3{,}06\\ \\Omega y la caída sube a \\Delta V = 25\\text{ A} \\times 3{,}06\\ \\Omega = 76{,}5\\text{ V}.\n",
+    );
+
+    let docx = registry
+        .convert(md.as_bytes(), Some("md"), "docx", None, &opts)
+        .expect("ordered list with inline latex -> docx");
+    let xml = read_docx_document_xml(&docx.bytes);
+
+    assert!(!xml.contains("$$"), "literal $$ leaked into DOCX XML:\n{xml}");
+    assert!(!xml.contains("<m:oMathPara>"), "prose list item wrongly wrapped as display math");
+    assert!(xml.contains("Cálculo considerando"), "list item prose mangled or glued");
+    assert!(xml.contains("de distancia lineal"), "item 2 prose collapsed into math");
+    assert!(xml.contains("0,5 mm²"), "expected clean 0,5 mm²");
+    assert!(xml.contains("181,75 V"), "expected clean 181,75 V");
+    if external_tool_status().pandoc {
+        assert!(xml.contains("<m:f>"), "expected native OMML fraction for R = 0,017*45/0,5");
+    }
+}
+
+#[test]
+fn bold_percentage_and_unescaped_percent_in_math_never_leak_into_docx() {
+    let registry = FormatRegistry::new();
+    let opts = ConversionOptions::default();
+
+    // Exact sentence from user screenshot where `pulldown-cmark` unescaped `\%` -> `%`
+    // inside bare `\mathbf{2{,}3\%}`, previously breaking Pandoc's math parser.
+    let md = concat!(
+        "Expresado en porcentaje respecto de 220\\text{ V}, resulta ",
+        "\\Delta U\\% = \\frac{5{,}03}{220} = \\mathbf{2{,}3\\%}, ",
+        "cumpliendo el límite máximo exigido del 3\\%.\n\n",
+        "También dentro de ecuación completa: $\\Delta U\\% = \\frac{5{,}03}{220} = \\mathbf{2{,}3\\%}$.\n",
+    );
+
+    let docx = registry
+        .convert(md.as_bytes(), Some("md"), "docx", None, &opts)
+        .expect("mathbf percent -> docx");
+    let xml = read_docx_document_xml(&docx.bytes);
+
+    assert!(!xml.contains(r"\mathbf"), "raw \\mathbf leaked into DOCX:\n{xml}");
+    assert!(!xml.contains("$"), "raw $ delimiter leaked into DOCX:\n{xml}");
+    assert!(!xml.contains("{,}"), "raw {{,}} leaked into DOCX:\n{xml}");
+    assert!(xml.contains("2,3%"), "expected bold 2,3% in DOCX");
+    assert!(xml.contains("<w:b"), "expected bold formatting for \\mathbf{{2{{,}}3\\%}}");
+    if external_tool_status().pandoc {
+        assert!(xml.contains("<m:f>"), "expected native OMML fraction for 5,03/220");
+    }
+}
+

@@ -8,6 +8,9 @@ WorkingDirectory=/home/ramiro/Documentos/Convertir-Todo
 ExecStart=/home/ramiro/.local/bin/text-converter
 Environment=HOST=127.0.0.1
 Environment=PORT=7878
+# Optional HTTPS (TLS) — uncomment and point to your local PEM cert chain & private key:
+# Environment=TLS_CERT_PATH=/home/ramiro/.config/text-converter/certs/fullchain.pem
+# Environment=TLS_KEY_PATH=/home/ramiro/.config/text-converter/certs/server.key
 Environment=PDFIUM_LIB_DIR=/home/ramiro/.local/lib/pdfium/lib
 Environment=FORM_TEMPLATES_DIR=/home/ramiro/.local/share/text-converter/templates
 Environment=RUST_LOG=info

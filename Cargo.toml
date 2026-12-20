@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 [dependencies]
 ammonia = "4"
 axum = { version = "0.8", features = ["multipart"] }
+axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 base64 = "0.22"
 chardetng = "0.1"
 docx-rs = "0.4"

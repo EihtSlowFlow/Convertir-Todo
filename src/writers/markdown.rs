@@ -1,5 +1,6 @@
 use std::fmt::Write;
 
+use crate::ir::math::escape_unescaped_percent_in_tex;
 use crate::ir::{Block, ColumnAlignment, Document, DocumentMetadata, Inline, ListItem};
 use crate::pipeline::{ConversionError, ConversionOptions, DocumentWriter};
 
@@ -118,7 +119,7 @@ fn render_block(block: &Block, list_depth: usize, out: &mut String) {
         }
         Block::MathDisplay(tex) => {
             out.push_str("$$\n");
-            out.push_str(tex.trim());
+            out.push_str(&escape_unescaped_percent_in_tex(tex.trim()));
             out.push_str("\n$$");
         }
         Block::BlockQuote(inner) => {
@@ -293,11 +294,12 @@ fn render_inlines(inlines: &[Inline], in_table: bool, out: &mut String) {
                 }
             }
             Inline::Math(tex) => {
+                let safe_tex = escape_unescaped_percent_in_tex(tex.trim());
                 out.push('$');
                 if in_table {
-                    out.push_str(&tex.trim().replace('|', r"\vert "));
+                    out.push_str(&safe_tex.replace('|', r"\vert "));
                 } else {
-                    out.push_str(tex.trim());
+                    out.push_str(&safe_tex);
                 }
                 out.push('$');
             }

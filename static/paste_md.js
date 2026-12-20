@@ -34,7 +34,7 @@ function collectBlocks(parent, out, listDepth) {
   let inlineBuf = "";
 
   const flushInline = () => {
-    const cleaned = collapseSpaces(inlineBuf).trim();
+    const cleaned = normalizeMarkdownEmphasis(collapseSpaces(inlineBuf)).trim();
     inlineBuf = "";
     if (cleaned) out.push(cleaned);
   };
@@ -72,7 +72,9 @@ function collectBlocks(parent, out, listDepth) {
     if (/^h[1-6]$/.test(tag)) {
       flushInline();
       const lvl = Number(tag[1]);
-      const text = collapseSpaces(renderInlines(node)).trim();
+      const text = normalizeMarkdownEmphasis(
+        collapseSpaces(renderInlines(node, { bold: false, italic: false }))
+      ).trim();
       if (text) out.push(`${"#".repeat(lvl)} ${text}`);
       continue;
     }
@@ -116,7 +118,9 @@ function collectBlocks(parent, out, listDepth) {
 
     if (tag === "p") {
       flushInline();
-      const text = collapseSpaces(renderInlines(node)).trim();
+      const text = normalizeMarkdownEmphasis(
+        collapseSpaces(renderInlines(node, { bold: false, italic: false }))
+      ).trim();
       if (text) out.push(text);
       continue;
     }
@@ -143,7 +147,7 @@ function collectBlocks(parent, out, listDepth) {
       continue;
     }
 
-    inlineBuf += renderInlineNode(node);
+    inlineBuf += renderInlineNode(node, { bold: false, italic: false });
   }
 
   flushInline();
@@ -185,7 +189,9 @@ function renderTable(tableEl) {
     for (const cell of tr.children) {
       const name = cell.tagName.toLowerCase();
       if (name !== "td" && name !== "th") continue;
-      const cellText = collapseSpaces(renderInlines(cell))
+      const cellText = normalizeMarkdownEmphasis(
+        collapseSpaces(renderInlines(cell, { bold: false, italic: false }))
+      )
         .trim()
         .replace(/\|/g, "\\|");
       cells.push(cellText);
@@ -209,19 +215,50 @@ function renderTable(tableEl) {
   return lines.join("\n");
 }
 
-function renderInlines(parent) {
+function renderInlines(parent, ctx = { bold: false, italic: false }) {
   let out = "";
   for (const node of parent.childNodes) {
     if (node.nodeType === Node.TEXT_NODE) {
       out += node.nodeValue || "";
     } else if (node.nodeType === Node.ELEMENT_NODE) {
-      out += renderInlineNode(node);
+      out += renderInlineNode(node, ctx);
     }
   }
   return out;
 }
 
-function renderInlineNode(el) {
+function wrapEmphasis(raw, marker) {
+  const m = raw.match(/^(\s*)([\s\S]*?)(\s*)$/);
+  if (!m) return raw;
+  const [, lead, core, trail] = m;
+  const trimmed = collapseSpaces(core).trim();
+  if (!trimmed) return lead || trail ? " " : "";
+  return `${lead}${marker}${trimmed}${marker}${trail}`;
+}
+
+function normalizeMarkdownEmphasis(str) {
+  let prev = "";
+  let cur = str;
+  // Fuse adjacent bold segments (`**foo** **bar**` -> `**foo bar**`, `**foo****bar**` -> `**foobar**`)
+  // so multi-span HTML bold from Google Docs / NotebookLM never emits broken `****` delimiters.
+  while (cur !== prev) {
+    prev = cur;
+    cur = cur.replace(/\*\*\*\*/g, "").replace(/\*\*(\s+)\*\*/g, "$1");
+  }
+  return cur;
+}
+
+function hasCssBold(el) {
+  const style = (el.getAttribute("style") || "").toLowerCase();
+  return /font-weight\s*:\s*(bold|[6-9]00)\b/.test(style);
+}
+
+function hasCssItalic(el) {
+  const style = (el.getAttribute("style") || "").toLowerCase();
+  return /font-style\s*:\s*italic\b/.test(style);
+}
+
+function renderInlineNode(el, ctx = { bold: false, italic: false }) {
   const tag = el.tagName.toLowerCase();
   if (tag === "script" || tag === "style") return "";
   if (el.classList && el.classList.contains("katex-html")) return "";
@@ -237,34 +274,45 @@ function renderInlineNode(el) {
   if (tag === "br") return " ";
   if (tag === "code") return `\`${el.textContent || ""}\``;
   if (tag === "sub") {
-    const t = collapseSpaces(renderInlines(el)).trim();
+    const t = collapseSpaces(renderInlines(el, ctx)).trim();
     return t ? `_{${t}}` : "";
   }
   if (tag === "sup") {
-    const t = collapseSpaces(renderInlines(el)).trim();
+    const t = collapseSpaces(renderInlines(el, ctx)).trim();
     return t ? `^{${t}}` : "";
   }
-  if ((tag === "strong" || tag === "b") && !isGoogleDocsDummyBold(el)) {
-    const t = collapseSpaces(renderInlines(el)).trim();
-    return t ? `**${t}**` : "";
+
+  const wantsBold =
+    !ctx.bold &&
+    (((tag === "strong" || tag === "b") && !isGoogleDocsDummyBold(el)) ||
+      (tag === "span" && hasCssBold(el)));
+  const wantsItalic =
+    !ctx.italic && (tag === "em" || tag === "i" || (tag === "span" && hasCssItalic(el)));
+
+  if (wantsBold || wantsItalic) {
+    const nextCtx = {
+      bold: ctx.bold || wantsBold,
+      italic: ctx.italic || wantsItalic,
+    };
+    let inner = renderInlines(el, nextCtx);
+    if (wantsItalic) inner = wrapEmphasis(inner, "*");
+    if (wantsBold) inner = wrapEmphasis(inner, "**");
+    return inner;
   }
-  if (tag === "em" || tag === "i") {
-    const t = collapseSpaces(renderInlines(el)).trim();
-    return t ? `*${t}*` : "";
-  }
+
   if (tag === "a") {
     const href = (el.getAttribute("href") || "").trim();
-    const label = collapseSpaces(renderInlines(el)).trim();
+    const label = collapseSpaces(renderInlines(el, ctx)).trim();
     if (href && /^https?:\/\//i.test(href) && label) {
       return `[${label}](${href})`;
     }
     return label;
   }
   if (tag === "p" || tag === "div") {
-    const inner = renderInlines(el);
+    const inner = renderInlines(el, ctx);
     return inner ? `${inner} ` : "";
   }
-  return renderInlines(el);
+  return renderInlines(el, ctx);
 }
 
 function collapseSpaces(str) {

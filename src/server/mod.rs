@@ -4,6 +4,7 @@ pub mod pdf_forms;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -13,6 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use axum_server::tls_rustls::RustlsConfig;
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
@@ -51,13 +53,15 @@ pub struct AppState {
     pub max_upload_bytes: usize,
 }
 
-/// Runtime configuration for the localhost HTTP server.
+/// Runtime configuration for the localhost HTTP/HTTPS server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub host: IpAddr,
     pub port: u16,
     pub max_upload_bytes: usize,
     pub templates_dir: PathBuf,
+    pub tls_cert_path: Option<PathBuf>,
+    pub tls_key_path: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -67,12 +71,15 @@ impl Default for ServerConfig {
             port: DEFAULT_PORT,
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             templates_dir: TemplateStore::default_dir(),
+            tls_cert_path: None,
+            tls_key_path: None,
         }
     }
 }
 
 impl ServerConfig {
-    /// Loads server configuration from `HOST`, `PORT`, `MAX_UPLOAD_BYTES`, and `FORM_TEMPLATES_DIR`.
+    /// Loads server configuration from `HOST`, `PORT`, `MAX_UPLOAD_BYTES`, `FORM_TEMPLATES_DIR`,
+    /// and optional `TLS_CERT_PATH` / `TLS_KEY_PATH`.
     /// Defaults strictly to `127.0.0.1:7878`.
     pub fn from_env() -> Result<Self, AppError> {
         let host = match std::env::var("HOST") {
@@ -99,6 +106,14 @@ impl ServerConfig {
             _ => DEFAULT_MAX_UPLOAD_BYTES,
         };
 
+        let tls_cert_path = non_empty_env_path("TLS_CERT_PATH");
+        let tls_key_path = non_empty_env_path("TLS_KEY_PATH");
+        if tls_cert_path.is_some() != tls_key_path.is_some() {
+            return Err(AppError::BadRequest(
+                "both TLS_CERT_PATH and TLS_KEY_PATH must be set to enable HTTPS".to_string(),
+            ));
+        }
+
         if !host.is_loopback() {
             warn!(%host, "server configured to bind non-loopback address explicitly");
         }
@@ -108,12 +123,22 @@ impl ServerConfig {
             port,
             max_upload_bytes,
             templates_dir: TemplateStore::default_dir(),
+            tls_cert_path,
+            tls_key_path,
         })
     }
 
     pub fn socket_addr(&self) -> SocketAddr {
         SocketAddr::new(self.host, self.port)
     }
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 #[derive(Debug, Serialize)]
@@ -239,16 +264,47 @@ pub fn build_router(config: &ServerConfig) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
-/// Runs the localhost HTTP server until a `SIGINT` or `SIGTERM` shutdown signal arrives.
+/// Runs the localhost HTTP (or HTTPS when `TLS_CERT_PATH` and `TLS_KEY_PATH` are set)
+/// server until a `SIGINT` or `SIGTERM` shutdown signal arrives.
 pub async fn serve(config: ServerConfig) -> Result<(), AppError> {
     let addr = config.socket_addr();
+    let app = build_router(&config);
+
+    if let (Some(cert_path), Some(key_path)) = (&config.tls_cert_path, &config.tls_key_path) {
+        let tls_config = RustlsConfig::from_pem_file(cert_path, key_path)
+            .await
+            .map_err(|err| {
+                AppError::Internal(format!(
+                    "failed loading TLS certificate '{}' / key '{}': {err}",
+                    cert_path.display(),
+                    key_path.display()
+                ))
+            })?;
+
+        let handle: axum_server::Handle<SocketAddr> = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            shutdown_handle.graceful_shutdown(Some(Duration::from_secs(10)));
+        });
+
+        info!("listening on https://{addr}");
+        axum_server::bind_rustls(addr, tls_config)
+            .handle(handle)
+            .serve(app.into_make_service())
+            .await
+            .map_err(|err| AppError::Internal(format!("HTTPS server error: {err}")))?;
+
+        info!("HTTPS server shut down cleanly");
+        return Ok(());
+    }
+
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| AppError::Internal(format!("failed to bind {addr}: {err}")))?;
 
     info!("listening on http://{addr}");
 
-    let app = build_router(&config);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await

@@ -123,7 +123,9 @@ grep -qE '(^|[[:space:]])convertidor-formatos([[:space:]]|$)' /etc/hosts \
 | Variable | Valor por defecto (Linux) | Descripción |
 | :--- | :--- | :--- |
 | `HOST` | `127.0.0.1` | Dirección de escucha (mantener loopback local salvo necesidad explícita) |
-| `PORT` | `7878` | Puerto HTTP local |
+| `PORT` | `7878` | Puerto HTTP/HTTPS local |
+| `TLS_CERT_PATH` | *(desactivado)* | Ruta a certificado PEM / `fullchain.pem` para habilitar HTTPS nativo (Rustls) |
+| `TLS_KEY_PATH` | *(desactivado)* | Ruta a clave privada PEM (requerida junto con `TLS_CERT_PATH`) |
 | `PDFIUM_LIB_DIR` | *(autodetectado en `~/.local/lib/pdfium/lib`)* | Carpeta que contiene `libpdfium.so` |
 | `FORM_TEMPLATES_DIR` | `data/form-templates` | Directorio donde se guardan las plantillas JSON |
 | `MAX_UPLOAD_BYTES` | `33554432` (32 MiB) | Tamaño máximo de archivo subido por petición |

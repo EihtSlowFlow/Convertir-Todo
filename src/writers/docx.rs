@@ -10,7 +10,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::bridges::{convert_via_pandoc, external_tool_status};
-use crate::ir::math::latex_to_unicode;
+use crate::ir::math::{is_plain_typographic_math, latex_to_unicode, unwrap_bold_plain_math};
 use crate::ir::{Block, ColumnAlignment, Document, Inline, ListItem, inlines_to_plain_text};
 use crate::pipeline::{ConversionError, ConversionOptions, DocumentWriter};
 use crate::writers::MarkdownWriter;
@@ -53,13 +53,15 @@ impl DocumentWriter for DocxWriter {
         doc: &Document,
         options: &ConversionOptions,
     ) -> Result<(Vec<u8>, Vec<String>), ConversionError> {
-        // When the document contains mathematical equations, emit native OOXML OMML
-        // (`<m:oMathPara>` / `<m:oMath>`) via Pandoc so Google Docs, Word, and LibreOffice
-        // render editable formatted equations instead of raw LaTeX text.
+        // Render simple typographic quantities/units (`0{,}015`, `20^\circ\text{C}`,
+        // `\Omega \cdot \text{mm}^2 / \text{m}`, `220\text{ V}`) as crisp upright Arial Unicode
+        // text so Google Docs never turns decimals into `0, 015` or units into math italics.
+        // True algebraic formulas and subscripted variables stay native OMML via Pandoc.
+        let prepared = flatten_plain_typographic_math_for_docx(doc);
         let mut warnings = Vec::new();
-        if doc.contains_math() {
+        if prepared.contains_math() {
             if external_tool_status().pandoc {
-                let md_bytes = MarkdownWriter.write(doc, options)?;
+                let md_bytes = MarkdownWriter.write(&prepared, options)?;
                 let docx_bytes = convert_via_pandoc(
                     &md_bytes,
                     "markdown+tex_math_dollars+pipe_tables+task_lists+strikeout+fenced_code_blocks",
@@ -67,7 +69,8 @@ impl DocumentWriter for DocxWriter {
                     "md",
                     "docx",
                 )?;
-                let styled_docx = inject_docx_table_borders(&docx_bytes).unwrap_or(docx_bytes);
+                let styled_docx =
+                    style_pandoc_docx(&docx_bytes, &prepared).unwrap_or(docx_bytes);
                 return Ok((styled_docx, warnings));
             }
             warnings.push(
@@ -76,7 +79,7 @@ impl DocumentWriter for DocxWriter {
             );
         }
 
-        let bytes = self.write(doc, options)?;
+        let bytes = self.write(&prepared, options)?;
         Ok((bytes, warnings))
     }
 
@@ -765,13 +768,122 @@ fn styled_run(text: &str, style: RunStyleState) -> Run {
     run
 }
 
-/// Injects visible grid borders (`0.75 pt`, `#B8C4D4`) and comfortable cell margins into
-/// Pandoc-generated DOCX tables so tables render cleanly in Google Docs, Word, and LibreOffice.
-fn inject_docx_table_borders(docx_bytes: &[u8]) -> Option<Vec<u8>> {
-    const TABLE_STYLE_XML: &str = r#"<w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="B8C4D4"/><w:left w:val="single" w:sz="6" w:space="0" w:color="B8C4D4"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="B8C4D4"/><w:right w:val="single" w:sz="6" w:space="0" w:color="B8C4D4"/><w:insideH w:val="single" w:sz="6" w:space="0" w:color="B8C4D4"/><w:insideV w:val="single" w:sz="6" w:space="0" w:color="B8C4D4"/></w:tblBorders><w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar>"#;
+fn flatten_plain_typographic_math_for_docx(doc: &Document) -> Document {
+    Document {
+        metadata: doc.metadata.clone(),
+        blocks: doc.blocks.iter().map(flatten_block_math).collect(),
+    }
+}
+
+fn flatten_block_math(block: &Block) -> Block {
+    match block {
+        Block::Heading { level, content } => Block::Heading {
+            level: *level,
+            content: flatten_inlines_math(content),
+        },
+        Block::Paragraph(inlines) => Block::Paragraph(flatten_inlines_math(inlines)),
+        Block::List {
+            ordered,
+            start,
+            items,
+        } => Block::List {
+            ordered: *ordered,
+            start: *start,
+            items: items
+                .iter()
+                .map(|item| ListItem {
+                    checked: item.checked,
+                    blocks: item.blocks.iter().map(flatten_block_math).collect(),
+                })
+                .collect(),
+        },
+        Block::Table {
+            headers,
+            alignments,
+            rows,
+        } => Block::Table {
+            headers: headers.iter().map(|c| flatten_inlines_math(c)).collect(),
+            alignments: alignments.clone(),
+            rows: rows
+                .iter()
+                .map(|r| r.iter().map(|c| flatten_inlines_math(c)).collect())
+                .collect(),
+        },
+        Block::BlockQuote(inner) => {
+            Block::BlockQuote(inner.iter().map(flatten_block_math).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn flatten_inlines_math(inlines: &[Inline]) -> Vec<Inline> {
+    inlines
+        .iter()
+        .map(|inline| match inline {
+            Inline::Math(tex) => {
+                if let Some(bold_text) = unwrap_bold_plain_math(tex) {
+                    Inline::Strong(vec![Inline::Text(bold_text)])
+                } else if is_plain_typographic_math(tex) {
+                    Inline::Text(latex_to_unicode(tex))
+                } else {
+                    Inline::Math(tex.clone())
+                }
+            }
+            Inline::Strong(c) => Inline::Strong(flatten_inlines_math(c)),
+            Inline::Emphasis(c) => Inline::Emphasis(flatten_inlines_math(c)),
+            Inline::Strikethrough(c) => Inline::Strikethrough(flatten_inlines_math(c)),
+            Inline::Link { label, url, title } => Inline::Link {
+                label: flatten_inlines_math(label),
+                url: url.clone(),
+                title: title.clone(),
+            },
+            other => other.clone(),
+        })
+        .collect()
+}
+
+struct PandocTableSpec {
+    has_headers: bool,
+    col_widths: Vec<usize>,
+}
+
+fn collect_table_specs(blocks: &[Block], out: &mut Vec<PandocTableSpec>) {
+    for block in blocks {
+        match block {
+            Block::Table { headers, rows, .. } => {
+                let num_cols = std::iter::once(headers.len())
+                    .chain(rows.iter().map(Vec::len))
+                    .max()
+                    .unwrap_or(0);
+                if num_cols > 0 {
+                    out.push(PandocTableSpec {
+                        has_headers: !headers.is_empty(),
+                        col_widths: compute_column_widths_twips(headers, rows, num_cols),
+                    });
+                }
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_table_specs(&item.blocks, out);
+                }
+            }
+            Block::BlockQuote(inner) => collect_table_specs(inner, out),
+            _ => {}
+        }
+    }
+}
+
+/// Restyles Pandoc-generated DOCX tables and document defaults so documents containing OMML
+/// equations share the exact same print-ready aesthetic as native `docx-rs` output:
+/// proportional column widths (`9638` twips), `0.75 pt` `#B8C4D4` grid/cell borders, `1 pt`
+/// `#94A3B8` header divider, `#EEF2F6` bold shaded header row, `#F8FAFC` zebra striping,
+/// top vertical alignment, compact cell spacing, and `Arial` body font.
+fn style_pandoc_docx(docx_bytes: &[u8], doc: &Document) -> Option<Vec<u8>> {
+    let mut table_specs = Vec::new();
+    collect_table_specs(&doc.blocks, &mut table_specs);
 
     let mut archive = ZipArchive::new(Cursor::new(docx_bytes)).ok()?;
-    let mut out_cursor = Cursor::new(Vec::with_capacity(docx_bytes.len() + 512));
+    let mut out_cursor = Cursor::new(Vec::with_capacity(docx_bytes.len() + 4096));
     {
         let mut writer = ZipWriter::new(&mut out_cursor);
         for idx in 0..archive.len() {
@@ -782,10 +894,13 @@ fn inject_docx_table_borders(docx_bytes: &[u8]) -> Option<Vec<u8>> {
 
             if name == "word/document.xml"
                 && let Ok(xml) = String::from_utf8(data.clone())
-                && xml.contains("</w:tblPr>")
-                && !xml.contains("<w:tblBorders>")
             {
-                let patched = xml.replace("</w:tblPr>", &format!("{TABLE_STYLE_XML}</w:tblPr>"));
+                let patched = style_pandoc_document_xml(&xml, &table_specs);
+                data = patched.into_bytes();
+            } else if name == "word/styles.xml"
+                && let Ok(xml) = String::from_utf8(data.clone())
+            {
+                let patched = style_pandoc_styles_xml(&xml);
                 data = patched.into_bytes();
             }
 
@@ -796,5 +911,298 @@ fn inject_docx_table_borders(docx_bytes: &[u8]) -> Option<Vec<u8>> {
         writer.finish().ok()?;
     }
     Some(out_cursor.into_inner())
+}
+
+fn style_pandoc_styles_xml(xml: &str) -> String {
+    // Switch Pandoc's default theme fonts to clean Arial, tighten Compact spacing inside
+    // tables, and prevent Pandoc's built-in `Table` firstRow rule from bottom-aligning headers.
+    let mut out = xml
+        .replace(
+            r#"w:asciiTheme="minorHAnsi""#,
+            r#"w:ascii="Arial" w:hAnsi="Arial""#,
+        )
+        .replace(
+            r#"w:asciiTheme="majorHAnsi""#,
+            r#"w:ascii="Arial" w:hAnsi="Arial""#,
+        )
+        .replace(r#" w:hAnsiTheme="minorHAnsi""#, "")
+        .replace(r#" w:hAnsiTheme="majorHAnsi""#, "")
+        .replace(r#"<w:vAlign w:val="bottom" />"#, r#"<w:vAlign w:val="top" />"#)
+        .replace(r#"<w:vAlign w:val="bottom"/>"#, r#"<w:vAlign w:val="top"/>"#);
+
+    out = out.replace(
+        r#"<w:spacing w:after="36" w:before="36" />"#,
+        r#"<w:spacing w:before="0" w:after="40" w:line="252" w:lineRule="auto" />"#,
+    );
+    out
+}
+
+fn style_pandoc_document_xml(xml: &str, specs: &[PandocTableSpec]) -> String {
+    let mut patched = replace_xml_elements(xml, "w:tbl", |tbl_idx, tbl_xml| {
+        style_single_pandoc_table(tbl_xml, specs.get(tbl_idx))
+    });
+
+    // Align A4 printable geometry (`9638` twips) with native `docx-rs` output so fixed-width
+    // tables align cleanly with surrounding paragraphs in Google Docs, Word, and LibreOffice.
+    if patched.contains("<w:sectPr") && !patched.contains("<w:pgMar") {
+        let a4_geom = format!(
+            r#"<w:pgSz w:w="{PAGE_WIDTH_TWIPS}" w:h="{PAGE_HEIGHT_TWIPS}"/><w:pgMar w:top="{PAGE_MARGIN_TWIPS}" w:right="{PAGE_MARGIN_TWIPS}" w:bottom="{PAGE_MARGIN_TWIPS}" w:left="{PAGE_MARGIN_TWIPS}" w:header="720" w:footer="720" w:gutter="0"/>"#
+        );
+        patched = patched.replace("</w:sectPr>", &format!("{a4_geom}</w:sectPr>"));
+    }
+    patched
+}
+
+fn style_single_pandoc_table(tbl_xml: &str, spec: Option<&PandocTableSpec>) -> String {
+    // Count columns from existing `<w:gridCol` if no IR spec is available.
+    let col_widths: Vec<usize> = match spec {
+        Some(s) if !s.col_widths.is_empty() => s.col_widths.clone(),
+        _ => {
+            let cols = tbl_xml.matches("<w:gridCol").count().max(1);
+            vec![TABLE_WIDTH_TWIPS / cols; cols]
+        }
+    };
+    let has_headers = spec.map(|s| s.has_headers).unwrap_or_else(|| tbl_xml.contains("<w:tblHeader"));
+
+    let new_tbl_pr = format!(
+        r#"<w:tblPr><w:tblW w:w="{TABLE_WIDTH_TWIPS}" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="{BORDER_COLOR}"/><w:left w:val="single" w:sz="6" w:space="0" w:color="{BORDER_COLOR}"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="{BORDER_COLOR}"/><w:right w:val="single" w:sz="6" w:space="0" w:color="{BORDER_COLOR}"/><w:insideH w:val="single" w:sz="6" w:space="0" w:color="{BORDER_COLOR}"/><w:insideV w:val="single" w:sz="6" w:space="0" w:color="{BORDER_COLOR}"/></w:tblBorders><w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr>"#
+    );
+
+    let mut new_grid = String::from("<w:tblGrid>");
+    for &w in &col_widths {
+        new_grid.push_str(&format!(r#"<w:gridCol w:w="{w}" w:type="dxa"/>"#));
+    }
+    new_grid.push_str("</w:tblGrid>");
+
+    let with_pr = replace_xml_elements(tbl_xml, "w:tblPr", |_, _| new_tbl_pr.clone());
+    let with_grid = replace_xml_elements(&with_pr, "w:tblGrid", |_, _| new_grid.clone());
+
+    replace_xml_elements(&with_grid, "w:tr", |row_idx, tr_xml| {
+        let is_header = has_headers && row_idx == 0;
+        let body_idx = if has_headers {
+            row_idx.saturating_sub(1)
+        } else {
+            row_idx
+        };
+        let is_zebra = !is_header && body_idx % 2 == 1;
+
+        let tr_with_split = ensure_tr_cant_split(tr_xml);
+        replace_xml_elements(&tr_with_split, "w:tc", |col_idx, tc_xml| {
+            let col_w = col_widths
+                .get(col_idx)
+                .copied()
+                .unwrap_or(TABLE_WIDTH_TWIPS / col_widths.len().max(1));
+            style_pandoc_table_cell(tc_xml, col_w, is_header, is_zebra)
+        })
+    })
+}
+
+fn ensure_tr_cant_split(tr_xml: &str) -> String {
+    if tr_xml.contains("<w:cantSplit") {
+        return tr_xml.to_string();
+    }
+    if tr_xml.contains("<w:trPr>") {
+        return tr_xml.replacen("<w:trPr>", "<w:trPr><w:cantSplit/>", 1);
+    }
+    if tr_xml.contains("<w:trPr />") {
+        return tr_xml.replacen("<w:trPr />", "<w:trPr><w:cantSplit/></w:trPr>", 1);
+    }
+    if tr_xml.contains("<w:trPr/>") {
+        return tr_xml.replacen("<w:trPr/>", "<w:trPr><w:cantSplit/></w:trPr>", 1);
+    }
+    if let Some(gt) = tr_xml.find('>') {
+        let mut out = String::with_capacity(tr_xml.len() + 32);
+        out.push_str(&tr_xml[..=gt]);
+        out.push_str("<w:trPr><w:cantSplit/></w:trPr>");
+        out.push_str(&tr_xml[gt + 1..]);
+        return out;
+    }
+    tr_xml.to_string()
+}
+
+fn style_pandoc_table_cell(tc_xml: &str, col_w: usize, is_header: bool, is_zebra: bool) -> String {
+    let (bottom_sz, bottom_color) = if is_header {
+        (8, HEADER_BORDER_BOTTOM_COLOR)
+    } else {
+        (6, BORDER_COLOR)
+    };
+    let shading = if is_header {
+        format!(r#"<w:shd w:val="clear" w:color="auto" w:fill="{HEADER_FILL_COLOR}"/>"#)
+    } else if is_zebra {
+        format!(r#"<w:shd w:val="clear" w:color="auto" w:fill="{ZEBRA_FILL_COLOR}"/>"#)
+    } else {
+        String::new()
+    };
+
+    let tc_pr = format!(
+        r#"<w:tcPr><w:tcW w:w="{col_w}" w:type="dxa"/><w:tcBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="{BORDER_COLOR}"/><w:left w:val="single" w:sz="6" w:space="0" w:color="{BORDER_COLOR}"/><w:bottom w:val="single" w:sz="{bottom_sz}" w:space="0" w:color="{bottom_color}"/><w:right w:val="single" w:sz="6" w:space="0" w:color="{BORDER_COLOR}"/></w:tcBorders>{shading}<w:vAlign w:val="top"/></w:tcPr>"#
+    );
+
+    let with_tc_pr = if tc_xml.contains("<w:tcPr") {
+        replace_xml_elements(tc_xml, "w:tcPr", |idx, orig| {
+            if idx == 0 {
+                tc_pr.clone()
+            } else {
+                orig.to_string()
+            }
+        })
+    } else if let Some(gt) = tc_xml.find('>') {
+        let mut out = String::with_capacity(tc_xml.len() + tc_pr.len());
+        out.push_str(&tc_xml[..=gt]);
+        out.push_str(&tc_pr);
+        out.push_str(&tc_xml[gt + 1..]);
+        out
+    } else {
+        tc_xml.to_string()
+    };
+
+    let with_spacing = replace_xml_elements(&with_tc_pr, "w:pPr", |_, ppr_xml| {
+        if ppr_xml.contains("<w:spacing") {
+            ppr_xml.to_string()
+        } else if let Some(end_idx) = ppr_xml.rfind("</w:pPr>") {
+            let mut out = String::with_capacity(ppr_xml.len() + 72);
+            out.push_str(&ppr_xml[..end_idx]);
+            out.push_str(r#"<w:spacing w:before="0" w:after="40" w:line="252" w:lineRule="auto"/>"#);
+            out.push_str(&ppr_xml[end_idx..]);
+            out
+        } else {
+            ppr_xml.to_string()
+        }
+    });
+
+    if !is_header {
+        return with_spacing;
+    }
+
+    // Ensure every text run in the header row renders bold for clear visual hierarchy.
+    replace_xml_elements(&with_spacing, "w:r", |_, r_xml| {
+        if r_xml.contains("<w:b/>") || r_xml.contains("<w:b ") {
+            return r_xml.to_string();
+        }
+        if r_xml.contains("<w:rPr>") {
+            return r_xml.replacen("<w:rPr>", "<w:rPr><w:b/><w:bCs/>", 1);
+        }
+        if r_xml.contains("<w:rPr />") {
+            return r_xml.replacen("<w:rPr />", "<w:rPr><w:b/><w:bCs/></w:rPr>", 1);
+        }
+        if r_xml.contains("<w:rPr/>") {
+            return r_xml.replacen("<w:rPr/>", "<w:rPr><w:b/><w:bCs/></w:rPr>", 1);
+        }
+        if let Some(gt) = r_xml.find('>') {
+            let mut out = String::with_capacity(r_xml.len() + 32);
+            out.push_str(&r_xml[..=gt]);
+            out.push_str("<w:rPr><w:b/><w:bCs/></w:rPr>");
+            out.push_str(&r_xml[gt + 1..]);
+            return out;
+        }
+        r_xml.to_string()
+    })
+}
+
+/// Replaces every top-level XML element `<tag ...>...</tag>` or self-closing `<tag .../>`
+/// in `xml` using callback `f(match_index, element_slice)`, properly respecting nesting depth
+/// and exact tag-name boundaries (so `<w:tr` never matches `<w:trPr`).
+fn replace_xml_elements<F>(xml: &str, tag: &str, mut f: F) -> String
+where
+    F: FnMut(usize, &str) -> String,
+{
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let bytes = xml.as_bytes();
+    let mut out = String::with_capacity(xml.len() + 256);
+    let mut pos = 0usize;
+    let mut match_idx = 0usize;
+
+    while let Some(rel) = xml[pos..].find(&open_prefix) {
+        let start = pos + rel;
+        let after_name = start + open_prefix.len();
+        if !is_xml_tag_boundary(bytes, after_name) {
+            out.push_str(&xml[pos..after_name]);
+            pos = after_name;
+            continue;
+        }
+
+        let Some(open_gt_rel) = xml[after_name..].find('>') else {
+            break;
+        };
+        let open_end = after_name + open_gt_rel + 1;
+        out.push_str(&xml[pos..start]);
+
+        // Self-closing tag (`<w:tcPr/>` or `<w:tcPr />`).
+        if bytes[open_end - 2] == b'/' {
+            let replacement = f(match_idx, &xml[start..open_end]);
+            out.push_str(&replacement);
+            match_idx += 1;
+            pos = open_end;
+            continue;
+        }
+
+        // Track nested occurrences of the same tag to locate the matching closing tag.
+        let mut depth = 1usize;
+        let mut scan = open_end;
+        let mut found_end = None;
+        while scan < xml.len() {
+            let next_open = find_next_open_tag(xml, &open_prefix, scan);
+            let next_close = xml[scan..].find(&close_tag).map(|r| scan + r);
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    let o_after = o + open_prefix.len();
+                    if let Some(gt_rel) = xml[o_after..].find('>') {
+                        let o_end = o_after + gt_rel + 1;
+                        if bytes[o_end - 2] != b'/' {
+                            depth += 1;
+                        }
+                        scan = o_end;
+                    } else {
+                        break;
+                    }
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    scan = c + close_tag.len();
+                    if depth == 0 {
+                        found_end = Some(scan);
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        if let Some(elem_end) = found_end {
+            let replacement = f(match_idx, &xml[start..elem_end]);
+            out.push_str(&replacement);
+            match_idx += 1;
+            pos = elem_end;
+        } else {
+            out.push_str(&xml[start..]);
+            pos = xml.len();
+            break;
+        }
+    }
+
+    if pos < xml.len() {
+        out.push_str(&xml[pos..]);
+    }
+    out
+}
+
+fn find_next_open_tag(xml: &str, open_prefix: &str, mut scan: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    while let Some(rel) = xml[scan..].find(open_prefix) {
+        let idx = scan + rel;
+        let after = idx + open_prefix.len();
+        if is_xml_tag_boundary(bytes, after) {
+            return Some(idx);
+        }
+        scan = after;
+    }
+    None
+}
+
+fn is_xml_tag_boundary(bytes: &[u8], idx: usize) -> bool {
+    bytes
+        .get(idx)
+        .is_some_and(|&b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'))
 }
 
